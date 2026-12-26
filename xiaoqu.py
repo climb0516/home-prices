@@ -6,11 +6,12 @@
 
 用法：
   python3 xiaoqu.py                 # 重新处理 xiaoqu.json 里已登记的所有文章（图片和识别结果有缓存）
-  python3 xiaoqu.py <文章网址> ...  # 登记新的一期再处理，例如每月新榜单出来后
+  python3 xiaoqu.py <文章网址> ...  # 登记新的一期再处理（杭州网文章，或潮新闻 tidenews.com.cn/news.html?id=… 原文）
+  python3 xiaoqu.py --no-geo ...    # 不调用高德，新小区先不定位（高德额度要先问过主人）
 高德 key：环境变量 AMAP_KEY，或本目录 .amap_key，或 ../hz-weekend/.amap_key（都不提交到仓库）。
 人工修正：xiaoqu_fix.json（识别错的小区名、要剔除的行、手动坐标），见文件里的说明。
 """
-import gzip, json, re, statistics, subprocess, sys, time, urllib.parse, urllib.request
+import gzip, html, json, re, statistics, subprocess, sys, time, urllib.parse, urllib.request
 from collections import Counter
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -51,6 +52,9 @@ def load(path, default):
 
 # ── 文章：所有分页的配图 ───────────────────────────
 def article_key(url):
+    t = re.search(r"tidenews\.com\.cn/news\.html\?id=(\d+)", url)
+    if t:                                                # 潮新闻原文（杭州网没转载的期次用这个），发布日期要读正文才知道
+        return "tide" + t.group(1), "", f"https://tidenews.com.cn/news.html?id={t.group(1)}"
     m = re.search(r"content/(\d{4})-(\d\d)/(\d\d)/content_(\d+)", url)
     if not m:
         raise ValueError(f"不认识的文章地址：{url}")
@@ -60,6 +64,13 @@ def article_key(url):
 
 def article_images(url):
     cid, pub, base = article_key(url)
+    if cid.startswith("tide"):
+        t = fetch(base)
+        title, day = re.search(r"<title>([^<]+)", t), re.search(r"20\d\d-\d\d-\d\d(?=T\d\d:)", t)
+        imgs = list(dict.fromkeys(html.unescape(u) for u in re.findall(r'src="(https://[^"]+\.8531\.cn/[^"]+\.(?:jpg|jpeg|png)\?[^"]*height=[^"]*)"', t)))
+        if not day or not imgs:
+            raise ValueError(f"潮新闻页面里没找到日期或配图：{base}")
+        return {"id": cid, "url": base, "published": day.group(0), "title": title.group(1).rsplit(" - ", 1)[0].strip() if title else "", "images": imgs}
     first = fetch(base + ".htm")
     title = re.search(r"<title>([^<_]+)", first)
     pages = sorted({int(n) for n in re.findall(rf"content_{cid}_(\d+)\.htm", first)} - {0, 1})
@@ -395,7 +406,7 @@ def match_market_top(items, fix):
 
 
 # ── 主流程 ──────────────────────────────────────
-def main(new_urls):
+def main(new_urls, use_geo=True):
     old = load(OUT, {})
     fix = load(FIX, {})
     rename, drop, manual = fix.get("rename", {}), set(fix.get("drop", [])), fix.get("geo", {})
@@ -454,7 +465,10 @@ def main(new_urls):
     KEY = amap_key()
     budget, calls, err = SEARCH_BUDGET, 0, None
     todo = [k for k in items if k not in manual and (k not in geo or geo[k].get("retry"))]
-    if todo and not KEY:
+    if not use_geo:                                     # 不调用高德：新小区先不定位，页面只在列表里显示
+        KEY = ""
+        err = f"本次没查坐标，{len(todo)} 个小区待查" if todo else None
+    elif todo and not KEY:
         err = "缺少高德 key（AMAP_KEY / .amap_key / ../hz-weekend/.amap_key）"
     for k in todo if KEY else []:
         it = items[k]
@@ -478,7 +492,7 @@ def main(new_urls):
     out = {
         "updated": datetime.now(CST).isoformat(timespec="seconds"),
         "city": "杭州",
-        "source": "潮新闻美好生活研究院「杭州二手房价涨跌榜」（杭州网刊登，数据来源中指研究院）",
+        "source": "潮新闻美好生活研究院「杭州二手房价涨跌榜」（潮新闻 / 杭州网刊登，数据来源中指研究院）",
         "months": dict(sorted(months.items())),
         "items": lst,
         "geo": {"ok": sum(1 for it in lst if it["loc"]), "miss": sum(1 for it in lst if not it["loc"]), "error": err},
@@ -494,4 +508,4 @@ def main(new_urls):
 
 KEY = ""
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    main([a for a in sys.argv[1:] if a != "--no-geo"], "--no-geo" not in sys.argv)

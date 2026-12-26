@@ -1,5 +1,6 @@
 # Created by 青云 on 2026/10/21.
 """Home Prices 数据抓取：统计局 70 个大中城市商品住宅销售价格指数。只用标准库。
+另外从杭州网补杭州市区二手房月度成交（hz_market.json）。
 
 每月一份发布稿（统计局「最新发布」），含新建商品住宅、二手住宅的环比 / 同比 / 年内平均，以及按面积分段的指数。
 首次运行从 START 月起回填历史；之后只看最新几页列表，有新的一期才抓。
@@ -102,6 +103,86 @@ def tier(city):
     return 1 if city in TIER1 else 2 if city in TIER2 else 3
 
 
+# ── 杭州二手房月度成交：杭州网经济新闻列表 → 成交报道正文（杭州贝壳研究院口径），只补 hz_market.json 里没有的 ──
+HZ_LIST = "https://hznews.hangzhou.com.cn/jingji/index{}.htm"
+HZ_PAGES = ["", "_2", "_3", "_4"]           # 约两周；每天跑一次，不会漏
+HZ_DEALS = re.compile(r"(\d{1,2})月份?，?杭州市区(?:（[^）]{1,12}）)?二手房(?:一共|共)?(?:网签|成交)(\d{4,5})套")
+HZ_AVG = re.compile(r"住宅(?:网签|成交)均价为?(\d\.\d{1,2})万元")
+
+
+def hz_article(url, published):
+    """成交报道 → (月份, {deals, avg, url, top?})；不是上个月的贝壳研究院全市数据就返回 None"""
+    t = re.sub(r"<script.*?</script>|<style.*?</style>", "", fetch(url), flags=re.S)
+    text = clean(t)
+    m = HZ_DEALS.search(text)
+    if not m or "贝壳研究院" not in text:
+        return None
+    y, mo = map(int, published.split("-")[:2])
+    y, mo = (y - 1, 12) if mo == 1 else (y, mo - 1)
+    if int(m.group(1)) != mo:                          # 只认上个月，避免把正文里回顾的旧月份当成新数据
+        return None
+    avg = HZ_AVG.search(text)
+    out = {"deals": int(m.group(2)), "avg": round(float(avg.group(1)) * 10000) if avg else None, "url": url, "auto": True}
+    rows = []
+    for ln in re.split(r"</p>|</tr>|<br", t, flags=re.I):       # 每日商报会附「成交排行榜」：排名 小区 城区 套数 均价，一行一段（或一行表格）
+        c = html.unescape(re.sub(r"<[^>]+>", " ", ln)).split()
+        if len(c) == 5 and c[0].isdigit() and re.fullmatch(r"[一-龥]{2,4}", c[2]) and re.fullmatch(r"\d{1,3}", c[3]) and re.fullmatch(r"\d{4,6}", c[4]):
+            rows.append([int(c[0]), c[1], c[2] if c[2][-1] in "区县市" else c[2] + "区", int(c[3]), int(c[4]), None])
+    if len(rows) >= 5 and [x[0] for x in rows] == list(range(1, len(rows) + 1)):
+        src = re.search(r"来源：([一-龥]{2,8}?)(?:作者|编辑|记者|$)", text)
+        out["top"] = {"src": src.group(1) if src else "杭州网", "url": url, "partial": False, "rows": rows}
+    return f"{y}-{mo:02d}", out
+
+
+def hz_market(xq_months):
+    """返回 (列表条数, 新发现的涨跌榜或 None)；有新月份就写进 hz_market.json"""
+    import xiaoqu                                       # 复用排行匹配和写文件；识别图片的部分只在 macOS 本机用
+    links, err = {}, None
+    for p in HZ_PAGES:
+        try:                                            # 偶尔有一页超时，不影响其它页
+            page = fetch(HZ_LIST.format(p), 15)
+        except Exception as e:
+            err = e
+            continue
+        for u, d, title in re.findall(r'href="(https://hznews\.hangzhou\.com\.cn/jingji/content/(\d{4}-\d\d/\d\d)/content_\d+\.htm)"[^>]*>([^<]+)<', page):
+            links[u] = (d.replace("/", "-"), html.unescape(title).strip(" ·\n"))
+        time.sleep(0.5)
+    if not links:
+        raise ValueError(err or "列表页没有文章，版式可能变了")
+    newest = max(v["published"] for v in xq_months.values()) if xq_months else ""
+    board = next(({"date": d, "title": t, "url": u} for u, (d, t) in links.items() if "二手房" in t and "涨跌榜" in t and d > newest), None)
+
+    market = json.loads(xiaoqu.MARKET.read_text("utf-8"))
+    months, changed = market["months"], False
+    for u, (d, t) in sorted(links.items(), key=lambda x: x[1][0]):
+        y, m = map(int, d.split("-")[:2])
+        have = months.get(f"{y}-{m - 1:02d}" if m > 1 else f"{y - 1}-12", {})
+        if "二手房" not in t or "涨跌榜" in t or (have.get("deals") and have.get("avg") and have.get("top")):
+            continue
+        got = hz_article(u, d)
+        time.sleep(0.5)
+        if not got:
+            continue
+        mo, v = got
+        prev = months.get(max(k for k in months if k < mo), {}).get("deals")
+        if prev and not 0.3 < v["deals"] / prev < 3.5:  # 春节前后波动也不到这么大，多半是解析错了
+            print("SKIP", mo, v["deals"], "与上月相差过大", u)
+            continue
+        cur = months.setdefault(mo, {})
+        if cur.get("deals"):                            # 已有这个月：只补缺的均价和排行，不动人工填的
+            v = {k: x for k, x in v.items() if k in ("avg", "top")}
+        for k, x in v.items():
+            if cur.get(k) is None and x is not None or k not in cur:
+                cur[k] = x
+                changed = True
+    if changed:
+        xiaoqu.CACHE.mkdir(parents=True, exist_ok=True)
+        xiaoqu.dump_market(market)
+        items = xiaoqu.load(xiaoqu.OUT, {}).get("items", [])
+        xiaoqu.match_market_top({f"{it['d']}|{it['n']}": it for it in items}, xiaoqu.load(xiaoqu.FIX, {}))
+    return len(links), board
+
+
 def main():
     now = datetime.now(CST)
     stamp = now.isoformat(timespec="seconds")
@@ -148,6 +229,26 @@ def main():
     sources.append({"name": "统计局 70 城发布稿", "ok": not fail, "count": ok, "updated": stamp,
                     **({"error": "; ".join(fail)[:300]} if fail else {})})
 
+    # 杭州：全市月度成交自动补，小区涨跌榜只检查有没有新一期（表格是图片，要在本机识别）
+    try:
+        xq = json.loads((ROOT / "xiaoqu.json").read_text("utf-8"))["months"]
+        n_links, board = hz_market(xq)
+        sources.append({"name": "杭州网 二手房月报", "ok": True, "count": n_links, "updated": stamp})
+    except Exception as e:
+        print("FAIL 杭州网", e)
+        board = (old.get("hz") or {}).get("board")
+        prev = next((s for s in old.get("sources", []) if s["name"] == "杭州网 二手房月报"), {})
+        sources.append({"name": "杭州网 二手房月报", "ok": False, "count": 0, "updated": prev.get("updated"), "error": str(e)[:160]})
+
+    def month_in(name):                 # 杭州两份文件各到哪个月
+        try:
+            d = json.loads((ROOT / name).read_text("utf-8"))
+            return max(d["months"]), d.get("updated", "")[:10]
+        except Exception:
+            return None, ""
+    hz = {"market": month_in("hz_market.json")[0], "xq": month_in("xiaoqu.json")[0], "xq_updated": month_in("xiaoqu.json")[1],
+          "board": board}               # board：发现了、但还没在本机识别的新一期小区涨跌榜，没有就是 null
+
     # 面积分段只留最近 SIZE_MONTHS 个月
     keep = set(sorted(months)[-SIZE_MONTHS:])
     for m, v in months.items():
@@ -184,6 +285,7 @@ def main():
         "tiers": {"1": TIER1, "2": TIER2},
         "months": dict(sorted(months.items())),
         "summary": summary,             # 字段只增不减，pages-dashboard 会读
+        "hz": hz,                       # 杭州两份数据各停在哪个月（页面「数据来源」和地图说明用）
         "sources": sources,
     }
     DATA_FILE.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), "utf-8")

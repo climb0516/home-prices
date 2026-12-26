@@ -674,6 +674,7 @@ function renderAside() {
     <div class="kv" style="margin-top:8px"><span>${nm} 月份数据</span><b>预计 ${nx.getMonth() + 1} 月 15–20 日</b></div>
     <p class="muted" style="margin-top:6px">页面每天检查一次，发布当天就会更新。</p>`;
   $('#sources').innerHTML = DATA.sources.map(x => `<div class="src"><span class="dot ${x.ok ? '' : 'bad'}"></span><span style="flex:1">${esc(x.name)}</span><span class="muted num">${x.ok ? x.count : '失败'}</span></div>`).join('') +
+    (DATA.hz ? `<div class="muted" style="margin-top:8px;line-height:1.8">杭州全市成交：到 ${mshort(DATA.hz.market)}，新月报出来后自动补<br>杭州小区榜：到 ${mshort(DATA.hz.xq)}，人工整理于 ${esc(DATA.hz.xq_updated)}${DATA.hz.board ? '（已有新一期，待整理）' : ''}</div>` : '') +
     `<div class="muted" style="margin-top:6px">共 ${MONTHS.length} 个月：${mshort(MONTHS[0])} – ${mshort(last)}</div>`;
 }
 
@@ -809,7 +810,7 @@ function renderMap() {
       <div class="panel xq-hero" id="xqHero"></div>
       <div class="xq-map"><div id="xqMap" style="height:100%"></div></div>
       <p class="muted xq-note" id="xqNote"></p>
-      ${XMK ? `<div class="section-title">全市二手房成交量<small>${esc(XMK.scope)}，每月网签套数 · 点有小区数据的月份切换地图</small></div>
+      ${XMK ? `<div class="section-title">全市二手房成交量<small>${esc(XMK.scope)}，每月网签套数 · 点柱子看当月排行，有小区榜的月份同时切换地图</small></div>
       <div class="panel chart xq-bars" id="xqBars"></div>
       <div class="section-title" id="xqTopTitle">当月成交排行</div>
       <div class="panel wrap" id="xqTop"></div>` : ''}
@@ -825,7 +826,7 @@ function renderMap() {
     XLEGEND = L.control({ position: 'bottomleft' });
     XLEGEND.onAdd = () => L.DomUtil.create('div', 'xq-legend');
     XLEGEND.addTo(MAP);
-    $('#xqMonth').onchange = e => { xs.month = e.target.value; xs.limit = 60; updateMap(); };
+    $('#xqMonth').onchange = e => { xs.month = e.target.value; xs.topM = ''; xs.limit = 60; updateMap(); };
     $('#xqDist').onchange = e => { xs.dist = e.target.value; store.set('xqDist', xs.dist); xs.limit = 60; updateMap(true); };
     $('#xqQ').oninput = e => { xs.q = e.target.value; xs.limit = 60; updateMap(); };
     $('#xqMore').onclick = () => { xs.limit += 120; updateList(); };
@@ -833,7 +834,7 @@ function renderMap() {
       let b;
       if ((b = e.target.closest('[data-xm]'))) { xs.mode = b.dataset.xm; store.set('xqMode', xs.mode); updateMap(); }
       else if ((b = e.target.closest('[data-xs]'))) { const s = b.dataset.xs; xs.dir = xs.sort === s ? -xs.dir : (s === 'n' ? 1 : -1); xs.sort = s; updateList(); }
-      else if ((b = e.target.closest('[data-xmm]'))) { if (XQ.months[b.dataset.xmm]) { xs.month = b.dataset.xmm; $('#xqMonth').value = xs.month; xs.limit = 60; updateMap(); } }
+      else if ((b = e.target.closest('[data-xmm]'))) { xs.topM = b.dataset.xmm; if (!XQ.months[xs.topM]) drawTopTable(); if (XQ.months[b.dataset.xmm]) { xs.month = b.dataset.xmm; $('#xqMonth').value = xs.month; xs.limit = 60; updateMap(); } }
       else if ((b = e.target.closest('[data-xd]'))) { xs.dist = xs.dist === b.dataset.xd ? '' : b.dataset.xd; store.set('xqDist', xs.dist); $('#xqDist').value = xs.dist; xs.limit = 60; updateMap(true); }
     });
     updateMap(!!xs.dist);
@@ -854,7 +855,7 @@ function drawMarketBars() {
     const pv = XMK.months[prevMonth(m)]?.deals, mom = pv ? (r.deals / pv - 1) * 100 : null;
     const tip = `${mlabel(m)}：${r.deals.toLocaleString()} 套${mom != null ? `，环比 ${pct(mom)}` : ''}${r.avg ? `，全市均价 ${yuan(r.avg)} 元/㎡` : ''}${r.tag ? `（${r.tag}）` : ''}${has ? '' : '，这个月没有小区涨跌榜'}`;
     const lab = (small && !on && i % 2 && i !== ms.length - 1) ? '' : `<text x="${x + bw / 2}" y="${y(r.deals) - 6}" text-anchor="middle" font-size="10.5" fill="${on ? 'var(--text-1)' : 'var(--text-3)'}" font-weight="${on ? 700 : 500}">${small ? (r.deals / 1000).toFixed(1) + 'k' : r.deals.toLocaleString()}</text>`;
-    return `<g data-xmm="${m}" style="cursor:${has ? 'pointer' : 'default'}"><title>${esc(tip)}</title>
+    return `<g data-xmm="${m}" style="cursor:pointer"><title>${esc(tip)}</title>
       <rect x="${x}" y="${P.t - 18}" width="${bw}" height="${H - P.t - P.b + 18}" fill="transparent"/>
       <rect x="${x + bw * 0.18}" y="${y(r.deals)}" width="${bw * 0.64}" height="${H - P.b - y(r.deals)}" rx="3" fill="${on ? 'var(--accent)' : 'var(--s2)'}" opacity="${on ? 1 : has ? .55 : .25}"/>${lab}
       <text x="${x + bw / 2}" y="${H - P.b + 14}" text-anchor="middle" font-size="10.5" fill="var(--text-3)">${+m.slice(5)}月</text>
@@ -868,11 +869,13 @@ function drawMarketBars() {
 // 当月成交排行（套数最多的 10～20 个小区）：匹配到地图小区的可点开详情
 function drawTopTable() {
   const el = $('#xqTop'); if (!el) return;
-  const t = XMK.months[xs.month]?.top;
-  $('#xqTopTitle').innerHTML = `${mlabel(xs.month)}成交排行${t ? `<small>${esc(t.src)}${t.partial ? ' · 只公布了前几名' : ` · 前 ${t.rows.length} 名`} · <a href="${esc(t.url)}" target="_blank" rel="noopener" style="text-decoration:underline">原文</a>；不同月份来源不同，套数口径可能有差异</small>` : ''}`;
+  // 成交排行比小区涨跌榜早出一个月左右：看最新一期地图时默认给最新的排行；点柱子可看任意月份
+  const newest = Object.keys(XMK.months).filter(m => XMK.months[m].top).sort().at(-1);
+  const tm = xs.topM || (xs.month === XM.at(-1) && newest > xs.month ? newest : xs.month), t = XMK.months[tm]?.top;
+  $('#xqTopTitle').innerHTML = `${mlabel(tm)}成交排行${t ? `<small>${esc(t.src)}${t.partial ? ' · 只公布了前几名' : ` · 前 ${t.rows.length} 名`} · <a href="${esc(t.url)}" target="_blank" rel="noopener" style="text-decoration:underline">原文</a>；不同月份来源不同，套数口径可能有差异</small>` : ''}`;
   if (!t) { el.innerHTML = '<div class="empty">这个月没找到按小区的成交排行（目前有排行的月份：' + Object.keys(XMK.months).filter(m => XMK.months[m].top).map(mshort).join('、') + '）</div>'; return; }
   el.innerHTML = `<table class="t"><thead><tr><th>名次</th><th style="text-align:left">小区</th><th>成交套数</th><th>该榜均价</th><th>涨跌榜均价</th></tr></thead><tbody>${t.rows.map(r => {
-    const it = r[5] && XQ.items.find(x => xkey(x) === r[5]), p = it?.p[xs.month];
+    const it = r[5] && XQ.items.find(x => xkey(x) === r[5]), p = it?.p[tm];
     return `<tr ${it ? `data-kit-item="xq/${encodeURIComponent(r[5])}"` : ''}><td>${r[0]}</td><td class="${it ? 'c' : ''}" style="text-align:left">${esc(r[1])}<small class="muted" style="margin-left:4px">${esc(r[2])}${it ? '' : ' · 不在小区地图上'}</small></td>
       <td><b>${r[3]}</b> 套</td><td>${yuan(r[4])}</td><td>${p ? yuan(p[0]) : '—'}</td></tr>`; }).join('')}</tbody></table>`;
 }
@@ -890,7 +893,8 @@ function updateMap(fit) {
     + (() => {                                                    // 全市网签套数（不受区县筛选影响）
       const r = XMK?.months[m]; if (!r) return '';
       const pv = XMK.months[prevMonth(m)]?.deals, mom = pv ? (r.deals / pv - 1) * 100 : null;
-      return `<div class="stat"><div class="k">全市二手房网签</div><div class="v num">${r.deals.toLocaleString()}<small class="muted"> 套</small>${mom != null ? ` <small class="${cls(mom)}" style="font-size:13px">${pct(mom)}</small>` : ''}</div></div>`;
+      return `<div class="stat"><div class="k">全市二手房网签</div><div class="v num">${r.deals.toLocaleString()}<small class="muted"> 套</small>${mom != null ? ` <small class="${cls(mom)}" style="font-size:13px">${pct(mom)}</small>` : ''}</div></div>`
+        + (() => { const n = Object.keys(XMK.months).sort().at(-1), x = XMK.months[n]; return n > m && m === XM.at(-1) ? `<div class="stat"><div class="k">最新 · ${mlabel(n)}网签</div><div class="v num">${x.deals.toLocaleString()}<small class="muted"> 套</small></div></div>` : ''; })();
     })();
   drawMarketBars();
   // 地图点
@@ -913,7 +917,7 @@ function updateMap(fit) {
   const [bins, cols, title] = xs.mode === 'pct' ? [PCT_BINS, PCT_COL, '环比（比上月）'] : [PRICE_BINS, PRICE_COL, '成交均价（元/㎡）'];
   XLEGEND.getContainer().innerHTML = `<b>${title}</b>${bins.map((b, i) => `<div><i style="background:${cols[i]}"></i>${b[1]}</div>`).join('')}${xs.mode === 'pct' ? '<div><i style="background:#adb5bd"></i>无上月数据</div>' : ''}${XMK?.months[m]?.top ? '<div><i style="background:transparent;box-shadow:0 0 0 2.5px #f59e0b inset"></i>当月成交排行上榜</div>' : ''}`;
   const miss = list.length - pts.length, M = XQ.months[m];
-  $('#xqNote').innerHTML = `${miss ? `${miss} 个小区没查到准确位置，只在下方列表里显示。` : ''}数据：${esc(XQ.source)}，${mlabel(m)}成交均价，<a href="${esc(M.url)}" target="_blank" rel="noopener" style="text-decoration:underline">杭州网 ${esc(M.published)} 原文</a>。只含当月成交活跃的小区；单个小区的均价受当月成交房源（户型、楼层、装修）影响，波动会比较大。`;
+  $('#xqNote').innerHTML = `${miss ? `${miss} 个小区没查到准确位置，只在下方列表里显示。` : ''}数据：${esc(XQ.source)}，${mlabel(m)}成交均价，<a href="${esc(M.url)}" target="_blank" rel="noopener" style="text-decoration:underline">${M.url.includes('tidenews') ? '潮新闻' : '杭州网'} ${esc(M.published)} 原文</a>。榜单是图片，由人工识别整理于 ${esc(XQ.updated.slice(0, 10))}，不是自动更新，目前到 ${mlabel(XM.at(-1))}${DATA.hz?.board ? `；<a href="${esc(DATA.hz.board.url)}" target="_blank" rel="noopener" style="text-decoration:underline">${esc(DATA.hz.board.date)} 的新一期</a>还没整理` : ''}。只含当月成交活跃的小区；单个小区的均价受当月成交房源（户型、楼层、装修）影响，波动会比较大。`;
   // 区县表（不受区县筛选影响）
   const byD = {};
   XQ.items.forEach(it => { const r = it.p[m]; if (r) (byD[it.d] = byD[it.d] || []).push(r); });
@@ -983,7 +987,7 @@ KIT.item('xq', key => {
       + KIT.sec('各期数据', `<div class="wrap"><table class="t"><thead><tr><th>月份</th><th>成交均价</th><th>成交套数</th><th>上月</th><th>环比</th></tr></thead><tbody>${rows}</tbody></table></div>`, '均价 元/㎡；套数只有上了成交排行的月份才有')
       + (near.length ? KIT.sec(`${esc(it.d)}均价相近的小区`, `<div class="kit-rows">${near.map(x => `<div class="kit-row" data-kit-go="xq/${encodeURIComponent(xkey(x))}"><span class="kit-rt">${esc(x.n)}</span>
           <span class="kit-rm">${yuan(x.p[last][0])} · <span class="${cls(x.p[last][2])}">${pct(x.p[last][2])}</span></span></div>`).join('')}</div>`, mlabel(last)) : '')
-      + KIT.p('数据来自潮新闻美好生活研究院每月「杭州二手房价涨跌榜」（杭州网刊登，数据来源中指研究院），由表格图片自动识别，个别数字可能有误，请以原文为准。'),
+      + KIT.p('数据来自潮新闻美好生活研究院每月「杭州二手房价涨跌榜」（潮新闻 / 杭州网刊登，数据来源中指研究院），由表格图片自动识别，个别数字可能有误，请以原文为准。'),
     acts: [it.loc ? { text: '在地图上看', pri: true, onclick: () => showOnMap(it) } : null,
       { text: '高德地图 ↗', href: it.loc ? `https://uri.amap.com/marker?position=${it.loc[0]},${it.loc[1]}&name=${encodeURIComponent(it.n)}&coordinate=gaode` : `https://uri.amap.com/search?keyword=${encodeURIComponent('杭州 ' + it.n)}` },
       { text: '原文 ↗', href: XQ.months[last].url }] };
